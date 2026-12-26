@@ -6,22 +6,30 @@
 // direct addresses are looked up ahead (yt-dlp, about 3 s) and kept in the store
 // for every session, so a warm player skips that step too.
 //
+// YouTube may refuse a stream (it asks for a sign-in, or the stream is gone).
+// Every track therefore has an internet radio station of a similar mood, which
+// mpv plays directly: it takes over when YouTube does not give the sound.
+//
 // A child lives as long as the loop reading it: ending the loop (Stop), the
 // stream ending, or the module unloading (Claude closed, the mod reloaded) kills it.
 import { atom, read, update } from 'claude-code'
 
-export type Track = { id: string; name: string; by: string; vid: string }
+export type Station = { name: string; url: string }
+export type Track = { id: string; name: string; by: string; vid: string; radio: Station }
+const soma = (id: string, name: string): Station => ({ name: `SomaFM ${name}`, url: `https://ice1.somafm.com/${id}-128-mp3` })
+const FLUID = soma('fluid', 'Fluid')
+const SALAD = soma('groovesalad', 'Groove Salad')
 // Long-running 24/7 streams. The menu shows them in columns of two, left to
 // right, so the last column (next to the button) holds the first two picks.
 export const TRACKS: Track[] = [
-  { id: 'chillhop', name: 'lofi hip hop radio', by: 'Chillhop Music', vid: '7NOSDKb0HlU' },
-  { id: 'chillhopradio', name: 'Chillhop Radio', by: 'Chillhop Music', vid: '5yx6BWlEVcY' },
-  { id: 'bootleg', name: 'sad & sleepy beats', by: 'the bootleg boy', vid: 'FWjZ0x2M8og' },
-  { id: 'jazz', name: 'jazz lofi radio', by: 'Lofi Girl', vid: 'E2vONfzoyRI' },
-  { id: 'synthwave', name: 'synthwave radio', by: 'Lofi Girl', vid: '4xDzrJKXOOY' },
-  { id: 'sleep', name: 'sleep/chill radio', by: 'Lofi Girl', vid: 'JD-kMIpDfnY' },
-  { id: 'lofigirl', name: 'lofi hip hop radio', by: 'Lofi Girl', vid: 'rFZHOHl-L8A' },
-  { id: 'claude', name: 'Claude FM', by: 'Claude', vid: 'tRsQsTMvPNg' },
+  { id: 'chillhop', name: 'lofi hip hop radio', by: 'Chillhop Music', vid: '7NOSDKb0HlU', radio: FLUID },
+  { id: 'chillhopradio', name: 'Chillhop Radio', by: 'Chillhop Music', vid: '5yx6BWlEVcY', radio: SALAD },
+  { id: 'bootleg', name: 'sad & sleepy beats', by: 'the bootleg boy', vid: 'FWjZ0x2M8og', radio: soma('gsclassic', 'Groove Salad Classic') },
+  { id: 'jazz', name: 'jazz lofi radio', by: 'Lofi Girl', vid: 'E2vONfzoyRI', radio: soma('sonicuniverse', 'Sonic Universe') },
+  { id: 'synthwave', name: 'synthwave radio', by: 'Lofi Girl', vid: '4xDzrJKXOOY', radio: { name: 'Nightride FM', url: 'https://stream.nightride.fm/nightride.mp3' } },
+  { id: 'sleep', name: 'sleep/chill radio', by: 'Lofi Girl', vid: 'JD-kMIpDfnY', radio: soma('dronezone', 'Drone Zone') },
+  { id: 'lofigirl', name: 'lofi hip hop radio', by: 'Lofi Girl', vid: 'rFZHOHl-L8A', radio: FLUID },
+  { id: 'claude', name: 'Claude FM', by: 'Claude', vid: 'tRsQsTMvPNg', radio: SALAD },
 ]
 // warmed up when the menu opens (all of them would be eight streams loading at
 // once): the last pick, then these; the rest start in two or three seconds
@@ -40,15 +48,21 @@ const lofiMenu = atom({ plugin: 'session-meter', key: 'lofiMenu' } as const, fal
 const lofiThumbs = atom({ plugin: 'session-meter', key: 'lofiThumbs' } as const, {} as Record<string, string>)
 
 // toasts, in the strip's language (set by the hooks module)
-export const LOFI_MSG = { need: 'Lo-fi needs mpv and yt-dlp: brew install mpv yt-dlp', fail: 'Lo-fi did not start: the stream is unavailable', vol: 'Lo-fi volume' }
+export const LOFI_MSG = { need: 'Lo-fi needs mpv and yt-dlp: brew install mpv yt-dlp', fail: 'Lo-fi did not start: the stream is unavailable', radio: 'YouTube did not give the stream, playing the radio instead', vol: 'Lo-fi volume' }
 
 const PATH = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'
 const URLS = 'lofiUrls' // store: vid -> { url, exp } (exp in seconds)
 const THUMBS = 'lofiThumbs' // store: vid -> { data, at }
 const DAY = 86_400_000
 
-type Proc = { stream: any; sock: string; vid: string; cached: boolean; t0: number }
+// cached: opened by a stored YouTube address; radio: the track's station, not YouTube
+type Proc = { stream: any; sock: string; vid: string; cached: boolean; radio: boolean; t0: number; ended?: boolean }
 let player: Proc | null = null
+let picks = 0 // raised by every pick and stop: a restart under way gives up when it changes
+// when YouTube last refused: until YT_REST has passed it is not asked again, and
+// tracks without a stored address go straight to their station
+let refusedAt = -Infinity
+const YT_REST = 10 * 60_000
 const warm: Record<string, Proc> = {}
 
 const bins: Record<string, string> = {}
@@ -128,6 +142,7 @@ async function lookUp($: any, ytdl: string, t: Track, format = 'bestaudio/best')
     const url = String(r.stdout).trim().split('\n')[0] ?? ''
     const exp = Number(url.match(/expire\/(\d+)/)?.[1] ?? 0)
     if (r.exitCode === 0 && url && exp) return { url, exp }
+    if (/sign in to confirm|HTTP Error 429/i.test(String(r.stderr ?? ''))) refusedAt = await $.clock.now()
   } catch {}
   return null
 }
@@ -142,6 +157,7 @@ async function prefetchUrls($: any) {
   if (await videoOn($))
     for (const t of TRACKS) if (!(await cachedUrl($, `${t.vid}:v`, nowMs))) jobs.push({ key: `${t.vid}:v`, t, format: 'bv*[height<=360]/b[height<=360]' })
   for (let k = 0; k < jobs.length; k += 4) {
+    if (nowMs - refusedAt < YT_REST) return // refused: more requests would only prolong it
     const batch = jobs.slice(k, k + 4)
     const got = await Promise.all(batch.map(j => lookUp($, ytdl, j.t, j.format)))
     try {
@@ -152,13 +168,15 @@ async function prefetchUrls($: any) {
   }
 }
 
-// Starts mpv for a track, paused (warm) or playing.
-async function spawn($: any, t: Track, paused: boolean): Promise<Proc | null> {
+// Starts mpv for a track, paused (warm) or playing: from YouTube, or from the
+// track's station when asked to or while YouTube refuses.
+async function spawn($: any, t: Track, paused: boolean, station = false): Promise<Proc | null> {
   const mpv = await find($, 'mpv')
   const ytdl = await find($, 'yt-dlp')
   if (!mpv || !ytdl) return null
   const nowMs = await $.clock.now()
-  const direct = await cachedUrl($, t.vid, nowMs)
+  const direct = station ? '' : await cachedUrl($, t.vid, nowMs)
+  const radio = station || (!direct && nowMs - refusedAt < YT_REST)
   const sock = `/tmp/session-meter-lofi-${t.vid}-${nowMs}.sock`
   const vol = await getVolume($)
   // Steady playback: start a few segments behind the live edge (a buffer from the
@@ -168,53 +186,62 @@ async function spawn($: any, t: Track, paused: boolean): Promise<Proc | null> {
     mpv, '--no-config', '--no-video', '--no-terminal', '--force-window=no', '--idle=no',
     `--volume=${vol}`,
     '--cache=yes', '--cache-secs=60', '--demuxer-max-bytes=32MiB', '--demuxer-readahead-secs=30',
-    '--demuxer-lavf-o=live_start_index=-4,http_persistent=0',
+    ...(radio ? [] : ['--demuxer-lavf-o=live_start_index=-4,http_persistent=0']), // HLS only
     '--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_delay_max=4',
     '--cache-pause-wait=2',
     `--input-ipc-server=${sock}`,
     ...(paused ? ['--pause'] : []),
-    ...(direct
-      ? ['--ytdl=no', direct]
+    ...(radio || direct
+      ? ['--ytdl=no', radio ? t.radio.url : direct]
       : ['--ytdl-format=bestaudio/best', `--script-opts=ytdl_hook-ytdl_path=${ytdl}`, watchUrl(t)]),
   ]
-  const p: Proc = { stream: $.process.spawn({ argv, env: { PATH } }), sock, vid: t.vid, cached: !!direct, t0: nowMs }
+  const p: Proc = { stream: $.process.spawn({ argv, env: { PATH } }), sock, vid: t.vid, cached: !!direct, radio, t0: nowMs }
   void watch($, p)
   return p
 }
 
 // Reads the child until it ends. Ending by itself (not stopped by us) means the
 // stream dropped or mpv failed: a stale cached address is forgotten and the track
-// tried once more through yt-dlp; otherwise the button goes back to Play.
+// tried once more through yt-dlp; when that fails too, its station takes over; when
+// the station fails, the button goes back to Play.
 async function watch($: any, p: Proc) {
   try {
     for await (const _ of p.stream) { /* mpv writes nothing: --no-terminal */ }
   } catch {}
+  p.ended = true
   // the control socket mpv may leave behind
   try { await $.process.run(['/bin/rm', '-f', p.sock], { timeoutMs: 5000 }) } catch {}
   if (video === p) {
     video = null
     return
   }
-  if (warm[p.vid] === p) {
-    delete warm[p.vid]
-    if (p.cached) await forgetUrl($, p.vid)
-  }
+  const failed = player === p || warm[p.vid] === p // not stopped by us
+  const nowMs = await $.clock.now()
+  if (failed && p.cached) await forgetUrl($, p.vid)
+  // yt-dlp got nothing playable
+  if (failed && !p.cached && !p.radio && nowMs - p.t0 < 20_000) refusedAt = nowMs
+  if (warm[p.vid] === p) delete warm[p.vid]
   if (player === p) {
     player = null
-    const quick = (await $.clock.now()) - p.t0 < 20_000
-    if (p.cached && quick) {
-      await forgetUrl($, p.vid)
-      const t = TRACKS.find(x => x.vid === p.vid)
-      const again = t ? await spawn($, t, false) : null
-      if (again) {
-        player = again
-        return
-      }
+    const mine = picks
+    const t = TRACKS.find(x => x.vid === p.vid)
+    const again = t && !p.radio ? await spawn($, t, false, !p.cached) : null
+    if (picks !== mine) return kill(again) // stopped or another track picked meanwhile
+    if (again) {
+      player = again
+      if (again.radio) await onRadio($, t!)
+      return
     }
     await update($, lofiTrack, () => '')
     await stopVideo()
     await $.ui.toast(LOFI_MSG.fail)
   }
+}
+
+// The station plays: it has no picture, and the toast says what is on.
+async function onRadio($: any, t: Track) {
+  await stopVideo()
+  await $.ui.toast(`${LOFI_MSG.radio}: ${t.radio.name}`)
 }
 
 async function kill(p: Proc | null | undefined) {
@@ -234,7 +261,7 @@ async function send($: any, p: Proc, command: unknown[]) {
 // Unpauses a warm player (its socket may not exist for the first instants
 // after the start: tried for up to 3 s).
 async function unpause($: any, p: Proc) {
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 15 && !p.ended; i++) {
     if (await send($, p, ['set_property', 'pause', false])) return true
     await $.clock.sleep({ ms: 200 })
   }
@@ -357,7 +384,7 @@ export async function setVideo($: any, on: boolean) {
   try { await $.store.set(VIDEO, on) } catch {}
   const t = TRACKS.find(x => x.vid === player?.vid)
   if (!on) await stopVideo()
-  else if (t && !video) void startVideo($, t)
+  else if (t && !player?.radio && !video) void startVideo($, t)
 }
 
 async function stopVideo() {
@@ -402,7 +429,7 @@ async function openVideo($: any, t: Track) {
       ? ['--ytdl=no', direct]
       : ['--ytdl-format=bv*[height<=360]/b[height<=360]', `--script-opts=ytdl_hook-ytdl_path=${ytdl}`, watchUrl(t)]),
   ]
-  const p: Proc = { stream: $.process.spawn({ argv, env: { PATH } }), sock, vid: t.vid, cached: !!direct, t0: nowMs }
+  const p: Proc = { stream: $.process.spawn({ argv, env: { PATH } }), sock, vid: t.vid, cached: !!direct, radio: false, t0: nowMs }
   void watch($, p)
   videoAt = `${w.x},${w.y},${w.w},${w.h},${w.screen}`
   return p
@@ -446,6 +473,7 @@ async function startVideo($: any, t: Track) {
 }
 
 export async function stopLofi($: any) {
+  picks++
   const p = player
   player = null
   await update($, lofiTrack, () => '')
@@ -456,7 +484,8 @@ export async function stopLofi($: any) {
 // The strip's button: Stop while playing; otherwise opens the menu (and warms
 // every track up) or closes it again.
 export async function pressLofi($: any) {
-  if (player) return stopLofi($)
+  // the track is set while a failed stream is being restarted, too
+  if (player || (await read($, lofiTrack))) return stopLofi($)
   return (await read($, lofiMenu)) ? closeMenu($) : openMenu($)
 }
 
@@ -493,7 +522,8 @@ export async function pickLofi($: any, id: string) {
   let p = warm[t.vid] ?? null
   delete warm[t.vid]
   await coolDown()
-  if (p && !(await unpause($, p))) {
+  // it may have failed while it was being unpaused
+  if (p && (!(await unpause($, p)) || p.ended)) {
     await kill(p)
     p = null
   }
@@ -505,7 +535,8 @@ export async function pickLofi($: any, id: string) {
   player = p
   await update($, lofiTrack, () => t.id)
   try { await $.store.set(LAST, t.id) } catch {}
-  if (await videoOn($)) void startVideo($, t)
+  if (p.radio) await onRadio($, t)
+  else if (await videoOn($)) void startVideo($, t)
 }
 
 // A reload killed whatever the module had running: start from Play, menu closed.

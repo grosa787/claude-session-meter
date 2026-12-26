@@ -65,6 +65,8 @@ The music starts the moment you pick: while the menu is open, the last stream yo
 
 Playback starts a few segments behind the live edge and keeps up to a minute read ahead, with a fresh connection per segment and automatic reconnects, so it does not stall. The volume starts at 60 (about −13 dB); change it with `/meter volume 0–100`.
 
+**When YouTube refuses**, a radio station of a similar mood plays instead, without a picture, and a message names it. YouTube sometimes answers with "Sign in to confirm you're not a bot"; the mod does not work around that check, it leaves YouTube alone for ten minutes and then tries again. The stations are [SomaFM](https://somafm.com) (Fluid, Groove Salad, Groove Salad Classic, Sonic Universe, Drone Zone) and [Nightride FM](https://nightride.fm).
+
 It plays through [mpv](https://mpv.io) with [yt-dlp](https://github.com/yt-dlp/yt-dlp); if they are missing, the button tells you to install them:
 
 ```

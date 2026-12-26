@@ -30,6 +30,7 @@ const THEME_NAMES: Record<string, [string, string]> = {}
 const BTN_W = 40 // room the Play button takes at the right of the strip
 LOFI_MSG.need = 'Lo-fi needs mpv and yt-dlp: brew install mpv yt-dlp'
 LOFI_MSG.fail = 'Lo-fi did not start: the stream is unavailable'
+LOFI_MSG.radio = 'YouTube did not give the stream, playing the radio instead'
 LOFI_MSG.vol = 'Lo-fi volume'
 
 const n = (v: number) => v.toLocaleString('en-US')
