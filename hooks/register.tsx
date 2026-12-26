@@ -674,31 +674,42 @@ ${Array.from({ length: COUNT }, (_, i) => one(i)).join('\n')}
 
 // The token counters live in the session's state, which a full restart of Claude
 // loses (the cost does not: the engine totals it). So they are also kept in the
-// plugin's store under the session's id, and read back when the same session is
-// resumed. Only the newest sessions are kept.
+// plugin's store and read back when the same session is resumed. Each session has
+// a key of its own: sessions running side by side share the store, and with one
+// record for all, a session could write back another's older numbers.
 type Saved = Pick<Stats, 'steps' | 'input' | 'output' | 'cacheRead' | 'cacheWrite' | 'hist' | 'lastAt' | 'goals' | 'ttl'> & { at: number }
-const TOTALS = 'totals'
-const KEEP = 40
-const saveTotals = async ($: any, s: Stats) => {
+const TOTALS = 'totals' // versions before the per-session keys kept every session here; read only
+const TOTAL_OF = 'total:'
+const KEEP = 500 // sessions, about 350 bytes each
+let saving: Promise<void> = Promise.resolve()
+// One save at a time, each with the counters as they stand then: agents answer in
+// parallel, and an older count must not land last.
+const saveTotals = ($: any) => (saving = saving.then(async () => {
   try {
-    const id = await $.session.id()
-    const all = (((await $.store.get(TOTALS)) ?? {}) as Record<string, Saved>)
-    all[id] = {
+    const s = await read($, stats)
+    const saved: Saved = {
       steps: s.steps, input: s.input, output: s.output, cacheRead: s.cacheRead, cacheWrite: s.cacheWrite,
       hist: s.hist, lastAt: s.lastAt, goals: s.goals ?? 0, ttl: s.ttl, at: await $.clock.now(),
     }
-    const ids = Object.keys(all)
-    if (ids.length > KEEP) for (const k of ids.sort((a, b) => all[b].at - all[a].at).slice(KEEP)) delete all[k]
-    await $.store.set(TOTALS, all)
+    await $.store.set(TOTAL_OF + (await $.session.id()), saved)
   } catch {}
-}
+}))
 const loadTotals = async ($: any): Promise<Saved | null> => {
   try {
     const id = await $.session.id()
-    return ((((await $.store.get(TOTALS)) ?? {}) as Record<string, Saved>)[id]) ?? null
+    return (await $.store.get(TOTAL_OF + id)) ?? (((await $.store.get(TOTALS)) ?? {}) as Record<string, Saved>)[id] ?? null
   } catch {
     return null
   }
+}
+// Drops the sessions unused the longest once there are more than KEEP.
+const pruneTotals = async ($: any) => {
+  try {
+    const keys = ((await $.store.keys()) as string[]).filter(k => k.startsWith(TOTAL_OF))
+    if (keys.length <= KEEP) return
+    const rows = await Promise.all(keys.map(async k => ({ k, at: ((await $.store.get(k)) as Saved | undefined)?.at ?? 0 })))
+    for (const { k } of rows.sort((x, y) => y.at - x.at).slice(KEEP)) await $.store.delete(k)
+  } catch {}
 }
 
 // the "standard" card's picture: the app's own plain ground
@@ -739,6 +750,7 @@ export const register: Register = on => {
           cacheWrite: saved.cacheWrite, hist: saved.hist, lastAt: saved.lastAt, goals: saved.goals, ttl: saved.ttl,
         })
     }
+    void pruneTotals($)
     // Keep the reasoning level, ultracode and the cost current while idle too.
     let lastPolled: string | undefined
     let seenSettingLevel = false
@@ -865,7 +877,7 @@ export const register: Register = on => {
       await update($, stats, s => ({ ...s, ttl: arg }))
     } else if (arg === 'reset') {
       await update($, stats, s => ({ ...empty, ttl: s.ttl, usd: s.usd, lastAt: s.lastAt }))
-      await saveTotals($, await read($, stats))
+      await saveTotals($)
     }
     await $.ui.open({ id: PANE })
     return { text: 'Session meter opened.' }
@@ -995,7 +1007,7 @@ export const register: Register = on => {
         // the cache countdown follows the main thread only
         lastAt: e.agentId ? s.lastAt : now,
       }))
-      await saveTotals($, await read($, stats))
+      await saveTotals($)
     }
     return r
   })
